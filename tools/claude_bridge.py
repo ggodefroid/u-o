@@ -397,6 +397,15 @@ class Desktop:
     def _x(self, *args):
         subprocess.run(["xdotool", *args], timeout=3, capture_output=True)
 
+    # ------------------------------------------------------------- Wayland (ydotool)
+    # Wayland lets no client find or focus other windows, so keys go to the focused one.
+    # ydotool needs its daemon (ydotoold) running with a socket the user can reach.
+    def _ydo(self):
+        return not IS_WIN and not IS_MAC and bool(os.environ.get("WAYLAND_DISPLAY")) and bool(shutil.which("ydotool"))
+
+    def _y(self, *args):
+        subprocess.run(["ydotool", *args], timeout=3, capture_output=True)
+
     # ------------------------------------------------------------- actions
     def interrupt_all(self):
         """Esc to every Claude window (interrupts the current turn), then give focus back."""
@@ -440,6 +449,8 @@ class Desktop:
                 target = wins[0][1]
             if not target or not self.focus(target):
                 return False
+        elif self._ydo():
+            target = None    # the focused window
         else:
             wins = self.claude_windows()
             if not wins:
@@ -453,18 +464,23 @@ class Desktop:
 
     def _hold(self, target, stop):
         t0 = time.time()
+        ydo = not IS_WIN and self._ydo()
+        if ydo:
+            self._y("key", "57:1")    # KEY_SPACE down; the Wayland client repeats a held key itself
         try:
             while not stop.is_set() and time.time() - t0 < 120:
                 if IS_WIN:
                     if self.foreground() != target:
                         break        # the user switched windows: let go
                     self.key(0x20)  # repeated key-down = what a held key sends
-                else:
+                elif not ydo:
                     self._x("keydown", "space")
                 stop.wait(0.033)
         finally:
             if IS_WIN:
                 self.key(0x20, up=True)
+            elif ydo:
+                self._y("key", "57:0")
             else:
                 self._x("keyup", "space")
             stop.set()
@@ -1822,6 +1838,27 @@ def autostart_path():
     return os.path.expanduser("~/.config/autostart/aiio-bridge.desktop")
 
 
+def ydotool_hint():
+    """Wayland: the microphone button holds Space through ydotool, whose daemon runs as root."""
+    if IS_WIN or IS_MAC or not os.environ.get("WAYLAND_DISPLAY"):
+        return
+    sock = os.environ.get("YDOTOOL_SOCKET") or os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), ".ydotool_socket")
+    if shutil.which("ydotool") and os.path.exists(sock):
+        print("  Wayland: ydotool is ready for the microphone button")
+        return
+    print("  Wayland: the microphone button needs ydotool (version 1.x) and its daemon, ydotoold.")
+    if not shutil.which("ydotool"):
+        print("    install the ydotool package, then run install again")
+        return
+    uid, gid = os.getuid(), os.getgid()
+    print("    ydotoold must run as root with a socket you own. With the systemd unit of the package:")
+    print("      sudo mkdir -p /etc/systemd/system/ydotool.service.d")
+    print("      printf '[Unit]\\nStartLimitIntervalSec=0\\n[Service]\\nExecStart=\\n"
+          f"ExecStart={shutil.which('ydotoold') or '/usr/bin/ydotoold'} -p {sock} -o {uid}:{gid}\\nRestartSec=2\\n' "
+          "| sudo tee /etc/systemd/system/ydotool.service.d/user-socket.conf")
+    print("      sudo systemctl daemon-reload && sudo systemctl enable --now ydotool")
+
+
 def install(args):
     d = load_settings()
     strip_ours(d)
@@ -1852,6 +1889,7 @@ def install(args):
                 f.write("[Desktop Entry]\nType=Application\nName=aiio bridge\n"
                         f"Exec={sys.executable} {os.path.abspath(__file__)}\nX-GNOME-Autostart-enabled=true\n")
         print(f"  the bridge starts at login: {p}")
+    ydotool_hint()
     print("Restart open Claude Code sessions so they pick up the hooks.")
     return 0
 
